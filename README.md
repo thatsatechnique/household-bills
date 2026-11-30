@@ -104,11 +104,21 @@ Quarterly and yearly bills carry a **Billed in** month. That drives the
 checklist, the alerts, and the set-aside fund. Details in
 [docs/data-format.md](docs/data-format.md).
 
+### Changing an amount
+
+Bills keep a dated amount history, so a price change doesn't rewrite the
+past. When you edit an existing bill's total or split, the editor asks
+**Effective from**: **Next month** (default), **This month**, **Pick a
+month**, or **Correct all months** for a typo. Past months keep their old
+amount on the checklist, in the reports and in set-aside accrual. A
+scheduled change shows on the bill card, e.g. "$90.00 from Dec 2026".
+
 ### Reports
 
 ![Reports](docs/reports-light.png)
 
-The year chart compares the normalized monthly budget with what was recorded.
+The year chart compares the normalized monthly budget with what was recorded;
+each month is budgeted at the amount in effect for that month.
 **Accrual** (default) spreads a quarterly payment across the months it covers
 so the bars line up; **Cash** shows the payment in the month it was made. The
 by-bill grid is editable — click any month to enter or correct an actual — and
@@ -118,7 +128,7 @@ carries a sparkline per bill.
 
 Past-due and coming-up bills sit at the top of the dashboard with one-click
 **Mark paid**. Marking a bill paid, from a pill or the checklist checkbox,
-records the budgeted amount as that month's actual unless you've already
+records that month's budgeted amount as its actual unless you've already
 entered one, so the reports fill in without extra typing. Near the end of a
 month the window rolls into next month.
 Desktop notifications fire once a day while the tab is open; there is no

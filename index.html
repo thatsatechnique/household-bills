@@ -169,6 +169,7 @@
   .chip.YEARLY{background:var(--chip-yearly-bg);color:var(--chip-yearly-fg)}
   .chip.due{background:var(--chip-due-bg);color:var(--chip-due-fg)}
   .chip.paid{background:var(--ok-soft);color:var(--ok)}
+  .amt-next{font-size:12.5px;color:var(--muted);margin-top:-5px}
   .split-cap{font-size:12.5px;color:var(--muted);border-top:1px dashed var(--border);padding-top:9px;
     margin-top:auto;word-break:break-word}
   .empty{color:var(--muted);font-size:14px;padding:10px 2px}
@@ -195,6 +196,9 @@
   .prefixed > input{padding-left:24px}
   .hint{font-size:12px;color:var(--muted)}
   .checkline{display:flex;align-items:center;gap:9px;font-size:14px}
+  .eff-opts{display:flex;flex-wrap:wrap;gap:6px 16px}
+  .eff-opts .checkline{font-size:13px}
+  .eff-opts input[type=month]{padding:3px 6px;font-size:13px}
   .checkline input{width:17px;height:17px;accent-color:var(--accent)}
 
   .split-box{border:1px solid var(--border);border-radius:12px;padding:12px;background:var(--bg)}
@@ -520,6 +524,7 @@
         <div class="field">
           <label for="fAmount">Total Amount *</label>
           <div class="prefixed"><span>$</span><input type="number" id="fAmount" step="0.01" min="0" placeholder="0.00"></div>
+          <div class="hint" id="amtSched" hidden></div>
         </div>
       </div>
       <div class="row2">
@@ -531,6 +536,18 @@
           <label>Status</label>
           <label class="checkline" style="padding-top:8px"><input type="checkbox" id="fActive" checked> Active</label>
         </div>
+      </div>
+
+      <div class="field" id="effField" hidden>
+        <label>Effective from</label>
+        <div class="eff-opts" role="radiogroup" aria-label="When the new amount takes effect">
+          <label class="checkline"><input type="radio" name="effWhen" id="effNext" value="next" checked> Next month</label>
+          <label class="checkline"><input type="radio" name="effWhen" id="effThis" value="this"> This month</label>
+          <label class="checkline"><input type="radio" name="effWhen" id="effPick" value="pick"> Pick a month
+            <input type="month" id="fEffMonth" aria-label="Month the new amount starts"></label>
+          <label class="checkline"><input type="radio" name="effWhen" id="effAll" value="all"> Correct all months (typo fix)</label>
+        </div>
+        <div class="hint" id="effHint"></div>
       </div>
 
       <div class="field" id="billMonthField" hidden>
@@ -706,7 +723,7 @@
    Constants & helpers
    ============================================================ */
 var APP_VERSION = "1.2.0";
-var SCHEMA_VERSION = 1;          // bump when the JSON shape changes; migrate in normalize()
+var SCHEMA_VERSION = 2;          // bump when the JSON shape changes; migrate in normalize()
 var STORE_KEY = "householdBills.data";
 var THEME_KEY = "householdBills.theme";
 
@@ -787,7 +804,16 @@ function billingMonthList(b){
 
 /* ---- set-aside fund ---- */
 // opening = balance at the start of fund.asOf, before that month's contribution.
-function fundMonthly(b){ return round2(monthlyOf(b)); }
+// Each month contributes that month's amount (see amountFor), so a scheduled
+// price change only alters accrual from the month it takes effect.
+function fundMonthlyAt(b, i){ return round2(monthlyAt(b, i)); }
+function fundMonthly(b){ return fundMonthlyAt(b, nowIdx()); }
+// Contributions for months a..b inclusive.
+function fundContribs(b, a, z){
+  var sum = 0;
+  for(var i = a; i <= z; i++) sum += fundMonthlyAt(b, i);
+  return sum;
+}
 function fundBalance(b, atIdx){
   if(!b.fund) return 0;
   var start = idxOfYm(b.fund.asOf);
@@ -797,18 +823,17 @@ function fundBalance(b, atIdx){
     var v = b.actuals[ymOfIdx(i)];
     if(v != null) paid += v;
   }
-  return round2(b.fund.opening + (atIdx - start + 1) * fundMonthly(b) - paid);
+  return round2(b.fund.opening + fundContribs(b, start, atIdx) - paid);
 }
 // "Fully funded as of today": whatever should have accrued since the last time
 // this bill was actually billed.
 function seedFund(b, curIdx){
-  var monthly = fundMonthly(b);
+  var monthly = fundMonthlyAt(b, curIdx);
   var curK = ymOfIdx(curIdx);
   var next = nextBillIdx(b, curIdx);
   if(next === curIdx && (b.paidMonths[curK] || b.actuals[curK] != null)) next = nextBillIdx(b, curIdx + 1);
-  var monthsUntil = Math.max(0, next - curIdx);
   // Enough banked that the remaining contributions land exactly on the amount due.
-  var desired = Math.max(0, round2(b.totalAmount - monthsUntil * monthly));
+  var desired = Math.max(0, round2(amountFor(b, ymOfIdx(next)) - fundContribs(b, curIdx + 1, next)));
   var payNow = b.actuals[curK];
   b.fund = { opening: round2(desired - monthly + (payNow == null ? 0 : payNow)), asOf: curK };
 }
@@ -823,8 +848,8 @@ function fundStatus(b){
   var curK = ymOfIdx(cur);
   if(next === cur && (b.paidMonths[curK] || b.actuals[curK] != null)) next = nextBillIdx(b, cur + 1);
   var monthsUntil = next - cur;
-  var projected = round2(bal + monthsUntil * monthly);
-  var need = b.totalAmount;
+  var projected = round2(bal + fundContribs(b, cur + 1, next));
+  var need = amountFor(b, ymOfIdx(next));     // what the next bill will actually be
   var state = bal + 0.005 >= need ? "funded" : (projected + 0.005 >= need ? "ontrack" : "short");
   return {
     balance: bal, monthly: monthly, nextIdx: next, monthsUntil: monthsUntil,
@@ -888,6 +913,40 @@ function cleanActuals(a){
   return out;
 }
 
+var YM_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+// Keeps splits whose person still exists; names follow the people list.
+function cleanSplits(raw, people){
+  if(!Array.isArray(raw) || !raw.length) return null;
+  var splits = raw.map(function(s){
+    var pid = String(s && s.personId || "");
+    var person = people.filter(function(p){ return p.id === pid; })[0];
+    return {
+      personId: pid,
+      name: (person ? person.name : (s && s.name) || pid),
+      percent: round2(num(s && s.percent)),
+      amount: round2(num(s && s.amount))
+    };
+  }).filter(function(s){
+    return people.some(function(p){ return p.id === s.personId; });
+  });
+  return splits.length ? splits : null;
+}
+
+// Validates a stored amount history: drops malformed entries, keeps the last
+// entry for a repeated month, sorts ascending by `from`, rounds totals.
+function cleanAmounts(raw, people){
+  if(!Array.isArray(raw)) return [];
+  var byFrom = {};
+  raw.forEach(function(e){
+    if(!e || typeof e !== "object" || !YM_RE.test(String(e.from))) return;
+    var t = parseFloat(e.total);
+    if(!isFinite(t) || t < 0) return;
+    byFrom[String(e.from)] = { from: String(e.from), total: round2(t), splits: cleanSplits(e.splits, people) };
+  });
+  return Object.keys(byFrom).sort().map(function(k){ return byFrom[k]; });
+}
+
 function normalize(raw){
   var data = { version: SCHEMA_VERSION, settings:{ leadDays:3, notify:false, lastNotify:"", basis:"accrual" }, people:[], bills:[] };
   if(!raw || typeof raw !== "object") return seedData();
@@ -896,7 +955,7 @@ function normalize(raw){
     console.warn("Data was written by a newer version (" + v + "); loading what this version understands.");
     setTimeout(function(){ toast("This data comes from a newer version — some fields may be ignored"); }, 300);
   }
-  // Migrations go here as `if(v < 2){ ... }` blocks when the format changes.
+  // Migrations: v1 -> v2 gives every bill an `amounts` history (see the bill loop below).
   if(raw.settings && typeof raw.settings === "object"){
     var ld = Math.round(num(raw.settings.leadDays));
     data.settings.leadDays = (ld >= 0 && ld <= 30) ? ld : 3;
@@ -914,36 +973,32 @@ function normalize(raw){
     var period = PERIODS[b.period] ? b.period : "MONTHLY";
     var dd = (b.dueDay === null || b.dueDay === undefined || b.dueDay === "") ? null
              : Math.min(31, Math.max(1, Math.round(num(b.dueDay))));
-    var splits = null;
-    if(Array.isArray(b.splits) && b.splits.length){
-      splits = b.splits.map(function(s){
-        var pid = String(s && s.personId || "");
-        var person = data.people.filter(function(p){ return p.id === pid; })[0];
-        return {
-          personId: pid,
-          name: (person ? person.name : (s && s.name) || pid),
-          percent: round2(num(s && s.percent)),
-          amount: round2(num(s && s.amount))
-        };
-      }).filter(function(s){
-        return data.people.some(function(p){ return p.id === s.personId; });
-      });
-      if(!splits.length) splits = null;
-    }
     var actuals = cleanActuals(b.actuals);
+    var paidMonths = (b.paidMonths && typeof b.paidMonths === "object") ? b.paidMonths : {};
+    var amounts = v >= 2 ? cleanAmounts(b.amounts, data.people) : [];
+    if(!amounts.length){
+      // v1 -> v2: the single amount becomes one entry starting at the earliest
+      // month the bill has any history for, so past months keep that amount.
+      var hist = Object.keys(paidMonths).concat(Object.keys(actuals)).filter(function(k){ return YM_RE.test(k); });
+      if(b.fund && typeof b.fund === "object" && YM_RE.test(String(b.fund.asOf))) hist.push(String(b.fund.asOf));
+      hist.sort();
+      amounts = [{ from: hist.length ? hist[0] : ymKey(), total: round2(num(b.totalAmount)), splits: cleanSplits(b.splits, data.people) }];
+    }
     var out = {
       id: String(b.id || uid("bill")),
       name: String(b.name || "Untitled"),
-      totalAmount: round2(num(b.totalAmount)),
+      totalAmount: 0,
       period: period,
       dueDay: dd,
       isActive: b.isActive !== false,
-      splits: splits,
-      paidMonths: (b.paidMonths && typeof b.paidMonths === "object") ? b.paidMonths : {},
+      splits: null,
+      amounts: amounts,
+      paidMonths: paidMonths,
       actuals: actuals,
       billMonth: null,
       fund: null
     };
+    syncMirror(out);
 
     if(out.period === "QUARTERLY" || out.period === "YEARLY"){
       var bm = Math.round(num(b.billMonth));
@@ -1306,7 +1361,45 @@ function renderStorage(){
    Domain math
    ============================================================ */
 function factorOf(period){ return (PERIODS[period] || PERIODS.MONTHLY).factor; }
-function monthlyOf(bill){ return bill.totalAmount * factorOf(bill.period); }
+function monthlyOf(bill){ return bill.totalAmount * factorOf(bill.period); }   // present tense (mirror)
+
+/* ---- effective-dated amounts ----
+   bill.amounts is the source of truth: [{ from:"YYYY-MM", total, splits }]
+   sorted by `from`. The entry with the greatest `from` <= a month is in effect
+   for it; months before the first entry use the first entry. totalAmount and
+   splits on the bill mirror whatever is in effect this month. */
+function entryFor(b, ym){
+  var a = b.amounts;
+  if(!a || !a.length) return { from: ym, total: b.totalAmount, splits: b.splits };
+  var hit = a[0];
+  for(var i = 1; i < a.length; i++){ if(a[i].from <= ym) hit = a[i]; else break; }
+  return hit;
+}
+function amountFor(b, ym){ return entryFor(b, ym).total; }
+function splitsFor(b, ym){ return entryFor(b, ym).splits; }
+function monthlyAt(b, i){ return amountFor(b, ymOfIdx(i)) * factorOf(b.period); }
+function syncMirror(b){
+  if(!b.amounts || !b.amounts.length) return;
+  var e = entryFor(b, ymKey());
+  b.totalAmount = e.total;
+  b.splits = e.splits;
+}
+// Insert or replace the entry starting at `from`; later entries stay as they are.
+function upsertAmount(b, from, total, splits){
+  var hit = b.amounts.filter(function(e){ return e.from === from; })[0];
+  if(hit){ hit.total = total; hit.splits = splits; }
+  else{
+    b.amounts.push({ from: from, total: total, splits: splits });
+    b.amounts.sort(function(x, y){ return x.from < y.from ? -1 : x.from > y.from ? 1 : 0; });
+  }
+  syncMirror(b);
+}
+// The next scheduled change after this month, if any.
+function upcomingChange(b){
+  var cur = ymKey();
+  return (b.amounts || []).filter(function(e){ return e.from > cur; })[0] || null;
+}
+function ymLabel(ym){ return MONTH_ABBR[parseInt(ym.slice(5,7), 10) - 1] + " " + ym.slice(0,4); }
 
 // A split set is treated as percent-driven when every percent is a finite
 // number and they sum to 100 (±0.01). Otherwise the stored dollar amounts win.
@@ -1385,11 +1478,12 @@ function dueOccurrences(){
       var day = effDue(b.dueDay, yy, mm);
       var date = new Date(yy, mm, day);
       var days = Math.round((date.getTime() - anchor) / 86400000);
-      if(off === 0 && days < 0) out.push({ bill:b, ym:ym, date:date, days:days, kind:"overdue" });
-      else if(days >= 0 && days <= lead) out.push({ bill:b, ym:ym, date:date, days:days, kind: days === 0 ? "today" : "soon" });
+      var amt = amountFor(b, ym);      // the amount for the month the occurrence falls in
+      if(off === 0 && days < 0) out.push({ bill:b, ym:ym, amount:amt, date:date, days:days, kind:"overdue" });
+      else if(days >= 0 && days <= lead) out.push({ bill:b, ym:ym, amount:amt, date:date, days:days, kind: days === 0 ? "today" : "soon" });
     });
   });
-  out.sort(function(a, b){ return a.date - b.date || b.bill.totalAmount - a.bill.totalAmount; });
+  out.sort(function(a, b){ return a.date - b.date || b.amount - a.amount; });
   return out;
 }
 
@@ -1427,6 +1521,8 @@ function evenSplit(people, total){
 function defer(fn){ setTimeout(fn, 0); }
 
 function renderAll(){
+  // Keep the present-tense mirrors right across a month rollover on an open tab.
+  if(state) state.bills.forEach(syncMirror);
   renderAlerts(); renderTiles(); renderFunds(); renderChecklist(); renderBills(); renderSubtitle();
   if(!$("viewReports").hidden) renderReports();
 }
@@ -1465,7 +1561,7 @@ function renderAlerts(){
     return '<div class="abar-items">' + list.map(function(o){
       return '<button class="apill" data-mark="' + esc(o.bill.id) + '" data-ym="' + o.ym + '">' +
         esc(o.bill.name) +
-        ' <span class="when">' + moneyWhole(o.bill.totalAmount) + ' &middot; ' + whenText(o) + '</span>' +
+        ' <span class="when">' + moneyWhole(o.amount) + ' &middot; ' + whenText(o) + '</span>' +
         '<span class="mark">Mark paid</span>' +
       '</button>';
     }).join("") + '</div>';
@@ -1475,7 +1571,7 @@ function renderAlerts(){
   if(overdue.length){
     html += '<div class="abar od"><div class="abar-h">' +
       '<strong>&#9888; ' + overdue.length + ' bill' + (overdue.length === 1 ? "" : "s") + ' past due</strong>' +
-      '<span class="sub">' + money(overdue.reduce(function(a,o){ return a + o.bill.totalAmount; }, 0)) + ' outstanding</span>' +
+      '<span class="sub">' + money(overdue.reduce(function(a,o){ return a + o.amount; }, 0)) + ' outstanding</span>' +
       (soon.length ? "" : tools) +
       '</div>' + pills(overdue) + '</div>';
   }
@@ -1562,7 +1658,7 @@ function fireNotification(force){
   }
   if(soon.length){
     lines.push("Next: " + soon.slice(0, 4).map(function(o){
-      return o.bill.name + " " + moneyWhole(o.bill.totalAmount) + " " + whenText(o);
+      return o.bill.name + " " + moneyWhole(o.amount) + " " + whenText(o);
     }).join(" · "));
   }
 
@@ -1705,16 +1801,17 @@ function renderChecklist(){
     var flag = overdue ? '<span class="cl-flag od">' + (past ? "Unpaid" : "Past due") + '</span>'
              : dueToday ? '<span class="cl-flag td">Due today</span>' : '';
     var act = b.actuals[ym];
+    var due = amountFor(b, ym);       // the amount in effect for the viewed month
     return '<div class="' + cls + '">' +
       '<input type="checkbox" data-paid="' + esc(b.id) + '"' + (isPaid ? " checked" : "") +
         ' aria-label="Mark ' + esc(b.name) + ' paid">' +
       '<span class="cl-name">' + esc(b.name) + '</span>' + flag +
       '<span class="cl-due">' + (b.dueDay != null ? "Due " + ordinal(b.dueDay) : "No due day") + '</span>' +
-      '<span class="cl-amt">' + money(b.totalAmount) + '</span>' +
+      '<span class="cl-amt">' + money(due) + '</span>' +
       '<span class="cl-actual"><b>$</b><input type="number" step="0.01" data-actual="' + esc(b.id) + '" ' +
-        'placeholder="' + b.totalAmount.toFixed(2) + '" value="' + (act != null ? act : "") + '" ' +
+        'placeholder="' + due.toFixed(2) + '" value="' + (act != null ? act : "") + '" ' +
         'aria-label="Actual amount paid for ' + esc(b.name) + '"></span>' +
-      varianceCell(b.totalAmount, act == null ? null : act) +
+      varianceCell(due, act == null ? null : act) +
     '</div>';
   }).join("");
 }
@@ -1729,6 +1826,7 @@ function billCard(b){
   if(b.dueDay != null) chips += '<span class="chip due">Due: ' + ordinal(b.dueDay) + '</span>';
   if(isFunded(b)) chips += '<span class="chip due">' + billingMonthList(b).join(" · ") + '</span>';
   if(b.isActive && b.paidMonths[ymKey()]) chips += '<span class="chip paid">Paid</span>';
+  var nx = upcomingChange(b);
   return '<article class="card' + (b.isActive ? "" : " inactive") + '">' +
     '<div class="card-top"><div class="card-name">' + esc(b.name) + '</div>' +
       '<div class="card-actions">' +
@@ -1736,6 +1834,7 @@ function billCard(b){
         '<button class="icon del" data-del="' + esc(b.id) + '" title="Delete" aria-label="Delete ' + esc(b.name) + '">&#128465;</button>' +
       '</div></div>' +
     '<div class="amount">' + moneyWhole(b.totalAmount) + ' <span class="per">/ ' + PERIODS[b.period].label.toLowerCase() + '</span></div>' +
+    (nx ? '<div class="amt-next">' + money(nx.total) + ' from ' + ymLabel(nx.from) + '</div>' : '') +
     '<div class="chips">' + chips + '</div>' +
     '<div class="split-cap">' + esc(splitSummary(b)) + '</div>' +
   '</article>';
@@ -1779,19 +1878,24 @@ function reportData(year){
     if(b.isActive) return true;
     return Object.keys(b.actuals).some(function(k){ return k.slice(0,4) === String(year); });
   }).map(function(b){
-    var perMonth = b.isActive ? round2(monthlyOf(b)) : 0;
-    var months = [], actualTotal = 0, recorded = 0;
+    var months = [], budget = [], actualTotal = 0, recorded = 0, budgetYtd = 0;
     for(var m = 0; m < 12; m++){
       var k = year + "-" + String(m+1).padStart(2, "0");
+      // Budget uses the amount in effect for that month.
+      var bm = b.isActive ? round2(amountFor(b, k) * factorOf(b.period)) : 0;
+      budget.push(bm);
+      if(m < elapsed) budgetYtd += bm;
       var v = b.actuals[k];
       v = (v == null ? null : round2(v));
       months.push(v);
       if(v != null){ actualTotal += v; recorded++; }
     }
     return {
-      bill: b, perMonth: perMonth, months: months,
+      // Budget/mo: the year's budget averaged per month, the same math as the
+      // footer total, so rows still add up when an amount changes mid-year.
+      bill: b, perMonth: round2(budget.reduce(function(x, y){ return x + y; }, 0) / 12), months: months, budget: budget,
       actualTotal: round2(actualTotal), recorded: recorded,
-      budgetYtd: round2(perMonth * elapsed)
+      budgetYtd: round2(budgetYtd)
     };
   }).sort(function(a, b){ return b.perMonth - a.perMonth || b.actualTotal - a.actualTotal; });
 
@@ -1802,7 +1906,7 @@ function reportData(year){
   for(var m = 0; m < 12; m++){
     var act = null, any = false, bud = 0;
     rows.forEach(function(r){
-      bud += r.perMonth;
+      bud += r.budget[m];
       if(r.months[m] != null){ any = true; act = (act || 0) + r.months[m]; }
     });
     byMonth.push({ budget: round2(bud), actual: any ? round2(act) : null });
@@ -1826,7 +1930,10 @@ function reportData(year){
     year: year, elapsed: elapsed, rows: rows, byMonth: byMonth, accrual: accrual,
     budgetYtd: round2(rows.reduce(function(a,r){ return a + r.budgetYtd; }, 0)),
     actualYtd: round2(rows.reduce(function(a,r){ return a + r.actualTotal; }, 0)),
-    budgetYear: round2(rows.reduce(function(a,r){ return a + r.perMonth * 12; }, 0)),
+    budgetYear: round2(rows.reduce(function(a,r){ return a + r.budget.reduce(function(x,y){ return x + y; }, 0); }, 0)),
+    // Footer Budget/mo: the sum of the rounded row figures, summed in cents, so
+    // the column the user reads adds up exactly.
+    budgetPerMonth: rows.reduce(function(a,r){ return a + Math.round(r.perMonth * 100); }, 0) / 100,
     recorded: rows.reduce(function(a,r){ return a + r.recorded; }, 0),
     slots: rows.length * elapsed
   };
@@ -1854,7 +1961,7 @@ function renderReports(){
       '<div class="sub">' + (variance > 0 ? "over" : variance < 0 ? "under" : "on") + ' budget · ' +
       (pct > 0 ? "+" : "") + pct + '%</div></div>' +
     '<div class="tile total"><div class="lbl">Full-year budget</div><div class="val">' + money(d.budgetYear) + '</div>' +
-      '<div class="sub">all 12 months at today\'s amounts</div></div>';
+      '<div class="sub">all 12 months at each month\'s amount</div></div>';
 
   var accrualOn = state.settings.basis !== "cash";
   $("basisAccrual").classList.toggle("on", accrualOn);
@@ -2008,7 +2115,7 @@ function renderBillTable(d){
   }).join("") + '</tbody>';
 
   var totV = round2(d.actualYtd - d.budgetYtd);
-  var foot = '<tfoot><tr><td>Total</td><td>' + money(round2(d.budgetYear / 12)) + '</td>' +
+  var foot = '<tfoot><tr><td>Total</td><td>' + money(d.budgetPerMonth) + '</td>' +
     d.byMonth.map(function(m){
       return '<td>' + (m.actual == null ? '<span style="color:var(--muted)">—</span>' : money(m.actual)) + '</td>';
     }).join("") +
@@ -2023,7 +2130,7 @@ function renderBillTable(d){
 // nothing has been entered, so "paid" and "what it cost" agree by default.
 // Unmarking removes the actual only if it still equals that default.
 function setPaid(b, ym, on){
-  var dflt = round2(b.totalAmount);
+  var dflt = round2(amountFor(b, ym));
   if(on){
     b.paidMonths[ym] = true;
     if(b.actuals[ym] == null) b.actuals[ym] = dflt;
@@ -2073,6 +2180,12 @@ function openBillModal(id){
   var hasSplit = !!(b && b.splits && b.splits.length);
   $("fSplitOn").checked = b ? hasSplit : true;
   splitMode = (hasSplit && !usesPercent(b.splits)) ? "amount" : "percent";
+
+  var nx = b ? upcomingChange(b) : null;
+  $("amtSched").hidden = !nx;
+  $("amtSched").textContent = nx ? "Scheduled: " + money(nx.total) + " from " + ymLabel(nx.from) : "";
+  $("effNext").checked = true;
+  $("fEffMonth").value = ymOfIdx(nowIdx() + 1);
 
   buildSplitRows(b);
   syncSplitUI();
@@ -2146,6 +2259,7 @@ function writeRows(rows){
 
 // Live recompute: computed column, running total, save-blocking state.
 function syncSplitUI(){
+  syncEffField();
   var on = $("fSplitOn").checked;
   $("splitRows").style.display = on ? "" : "none";
   $("modeToggle").style.display = on ? "" : "none";
@@ -2212,6 +2326,75 @@ function setMode(mode){
   syncSplitUI();
 }
 
+// The splits the form currently describes, for a given bill total.
+function formSplits(total){
+  if(!$("fSplitOn").checked || !state.people.length) return null;
+  var splits = readRows().map(function(r){
+    return splitMode === "percent"
+      ? { personId:r.personId, name:r.name, percent: round2(r.value), amount: round2(total * r.value / 100) }
+      : { personId:r.personId, name:r.name, amount: round2(r.value),
+          percent: total > 0 ? round2(r.value / total * 100) : 0 };
+  });
+  if(splitMode === "percent"){
+    // Fix penny drift so the shares add up to the bill total exactly.
+    var sumAmt = round2(splits.reduce(function(a,s){ return a + s.amount; }, 0));
+    if(Math.abs(sumAmt - total) >= 0.01 && splits.length){
+      splits[0].amount = round2(splits[0].amount + (total - sumAmt));
+    }
+  }
+  return splits;
+}
+
+// Fits the form's split to another month's total: percent splits recompute
+// their dollars (penny drift on the first person); dollar splits must already
+// add up to that total.
+function splitsForTotal(splits, total){
+  if(!splits || !splits.length) return { splits: splits };
+  if(splitMode === "percent"){
+    var out = splits.map(function(sp){ return Object.assign({}, sp, { amount: round2(total * sp.percent / 100) }); });
+    var sum = round2(out.reduce(function(a, sp){ return a + sp.amount; }, 0));
+    if(Math.abs(sum - total) >= 0.01) out[0].amount = round2(out[0].amount + (total - sum));
+    return { splits: out };
+  }
+  var aSum = round2(splits.reduce(function(a, sp){ return a + sp.amount; }, 0));
+  if(Math.abs(aSum - total) >= 0.01){
+    return { error: "The dollar split adds up to " + money(aSum) + " but the amount is " + money(total) };
+  }
+  return { splits: splits.map(function(sp){ return Object.assign({}, sp, { percent: total > 0 ? round2(sp.amount / total * 100) : 0 }); }) };
+}
+
+// Same split as far as the driving values go (percent or dollar mode); a
+// person missing from one side counts as zero.
+function sameSplits(a, b){
+  var an = !a || !a.length, bn = !b || !b.length;
+  if(an || bn) return an === bn;
+  var pct = usesPercent(a);
+  if(pct !== usesPercent(b)) return false;
+  var key = pct ? "percent" : "amount", va = {}, vb = {}, ids = {};
+  a.forEach(function(s){ va[s.personId] = s[key]; ids[s.personId] = 1; });
+  b.forEach(function(s){ vb[s.personId] = s[key]; ids[s.personId] = 1; });
+  return Object.keys(ids).every(function(id){ return Math.abs((va[id] || 0) - (vb[id] || 0)) < 0.005; });
+}
+
+// "Effective from" only applies when an existing bill's total or split changes.
+function syncEffField(){
+  var b = editingId ? state.bills.filter(function(x){ return x.id === editingId; })[0] : null;
+  var total = currentTotal();
+  var changed = !!b && (total !== b.totalAmount || !sameSplits(formSplits(total), b.splits));
+  $("effField").hidden = !changed;
+  $("fEffMonth").disabled = !$("effPick").checked;
+  if(!changed) return;
+  var when = effWhen();
+  $("effHint").textContent = when === "all"
+    ? "Rewrites the amount for every month that used " + money(b.totalAmount) + " — use it to fix a typo."
+    : "Months before " + (when === "this" ? "this one" : when === "next" ? "next month" : "the one you pick") +
+      " keep their old amount; scheduled later changes stay as they are.";
+}
+function effWhen(){
+  var r = document.querySelector('input[name="effWhen"]:checked');
+  return r ? r.value : "next";
+}
+
 function saveBill(){
   var name = $("fName").value.trim();
   var total = currentTotal();
@@ -2227,23 +2410,7 @@ function saveBill(){
     $("billError").textContent = "Due day must be between 1 and 31."; return;
   }
 
-  var splits = null;
-  if($("fSplitOn").checked && state.people.length){
-    var rows = readRows();
-    splits = rows.map(function(r){
-      return splitMode === "percent"
-        ? { personId:r.personId, name:r.name, percent: round2(r.value), amount: round2(total * r.value / 100) }
-        : { personId:r.personId, name:r.name, amount: round2(r.value),
-            percent: total > 0 ? round2(r.value / total * 100) : 0 };
-    });
-    if(splitMode === "percent"){
-      // Fix penny drift so the shares add up to the bill total exactly.
-      var sumAmt = round2(splits.reduce(function(a,s){ return a + s.amount; }, 0));
-      if(Math.abs(sumAmt - total) >= 0.01 && splits.length){
-        splits[0].amount = round2(splits[0].amount + (total - sumAmt));
-      }
-    }
-  }
+  var splits = formSplits(total);
 
   var period = $("fPeriod").value;
   var newCycle = (period === "QUARTERLY" || period === "YEARLY");
@@ -2251,16 +2418,46 @@ function saveBill(){
 
   var bill = editingId ? state.bills.filter(function(b){ return b.id === editingId; })[0] : null;
   if(bill){
+    if(!bill.amounts || !bill.amounts.length) bill.amounts = [{ from: ymKey(), total: bill.totalAmount, splits: bill.splits }];
+    var totalChanged = total !== bill.totalAmount;
+    var amtChanged = totalChanged || !sameSplits(splits, bill.splits);
+    var when = effWhen(), from = null, entryTotal = total, entrySplits = splits;
+    if(amtChanged && when !== "all"){
+      from = when === "this" ? ymKey() : when === "pick" ? String($("fEffMonth").value) : ymOfIdx(nowIdx() + 1);
+      if(!YM_RE.test(from)){ $("billError").textContent = "Pick the month the new amount starts."; return; }
+      if(!totalChanged){
+        // Only the split changed: the amount in effect for that month (which may
+        // be a scheduled change) stays as it is, and the split is fitted to it.
+        // When that total is the one in the editor, the usual split rules apply
+        // (a dollar mismatch warns but saves).
+        entryTotal = amountFor(bill, from);
+        if(entryTotal !== total){
+          var fit = splitsForTotal(splits, entryTotal);
+          if(fit.error){ $("billError").textContent = fit.error + " for " + ymLabel(from) + "."; return; }
+          entrySplits = fit.splits;
+        }
+      }
+    }
     var cycleChanged = bill.period !== period || bill.billMonth !== billMonth;
-    bill.name = name; bill.totalAmount = total; bill.period = period;
-    bill.dueDay = dueDay; bill.isActive = $("fActive").checked; bill.splits = splits;
+    bill.name = name; bill.period = period;
+    bill.dueDay = dueDay; bill.isActive = $("fActive").checked;
     bill.billMonth = billMonth;
+    if(amtChanged){
+      if(from) upsertAmount(bill, from, entryTotal, entrySplits);
+      else{
+        // Typo fix: rewrite the entry in effect this month, keeping its start.
+        var cur = entryFor(bill, ymKey());
+        cur.total = total; cur.splits = splits;
+        syncMirror(bill);
+      }
+    }
     if(!newCycle) bill.fund = null;
     else if(!bill.fund || cycleChanged) seedFund(bill, nowIdx());
   }else{
     var nb = {
       id: uid("bill"), name:name, totalAmount:total, period:period,
       dueDay:dueDay, isActive:$("fActive").checked, splits:splits,
+      amounts:[{ from: ymKey(), total: total, splits: splits }],
       paidMonths:{}, actuals:{}, billMonth:billMonth, fund:null
     };
     if(newCycle) seedFund(nb, nowIdx());
@@ -2306,15 +2503,17 @@ function savePeople(){
   var keep = {};
   people.forEach(function(p){ keep[p.id] = p.name; });
 
-  state.bills.forEach(function(b){
-    if(!b.splits) return;
-    var kept = b.splits.filter(function(s){ return s.personId in keep; });
-    var dropped = b.splits.filter(function(s){ return !(s.personId in keep); });
-    if(!kept.length){ b.splits = null; return; }
+  // Every entry in a bill's amount history carries its own split, so renames
+  // and removals apply to all of them, then the mirror is refreshed.
+  function adjust(splits, total){
+    if(!splits) return null;
+    var kept = splits.filter(function(s){ return s.personId in keep; });
+    var dropped = splits.filter(function(s){ return !(s.personId in keep); });
+    if(!kept.length) return null;
     kept.forEach(function(s){ s.name = keep[s.personId]; });
 
     if(dropped.length){
-      var wasPct = usesPercent(b.splits);
+      var wasPct = usesPercent(splits);
       // Redistribute the removed people's share proportionally across those who remain.
       var freedPct = dropped.reduce(function(a,s){ return a + s.percent; }, 0);
       var freedAmt = dropped.reduce(function(a,s){ return a + s.amount; }, 0);
@@ -2328,12 +2527,18 @@ function savePeople(){
       if(Math.abs(pSum - 100) < 1 && pSum !== 100) kept[0].percent = round2(kept[0].percent + (100 - pSum));
       if(wasPct){
         // Percent-driven split: re-derive dollars so they land exactly on the bill total.
-        kept.forEach(function(s){ s.amount = round2(b.totalAmount * s.percent / 100); });
+        kept.forEach(function(s){ s.amount = round2(total * s.percent / 100); });
         var aSum = round2(kept.reduce(function(a,s){ return a + s.amount; }, 0));
-        if(Math.abs(aSum - b.totalAmount) >= 0.01) kept[0].amount = round2(kept[0].amount + (b.totalAmount - aSum));
+        if(Math.abs(aSum - total) >= 0.01) kept[0].amount = round2(kept[0].amount + (total - aSum));
       }
     }
-    b.splits = kept;
+    return kept;
+  }
+  state.bills.forEach(function(b){
+    if(b.amounts && b.amounts.length){
+      b.amounts.forEach(function(e){ e.splits = adjust(e.splits, e.total); });
+      syncMirror(b);
+    }else b.splits = adjust(b.splits, b.totalAmount);
   });
 
   state.people = people;
@@ -2659,6 +2864,7 @@ function init(){
     syncSplitUI();
   });
   $("fAmount").addEventListener("input", function(){ syncSplitUI(); syncBillMonthField(); });
+  document.querySelectorAll('input[name="effWhen"]').forEach(function(r){ r.addEventListener("change", syncEffField); });
   $("fPeriod").addEventListener("change", syncBillMonthField);
   $("fBillMonth").addEventListener("change", syncBillMonthField);
   $("modePct").addEventListener("click", function(){ setMode("percent"); });
@@ -2844,6 +3050,7 @@ function init(){
                 setMonth:function(y,m){ viewMonth = new Date(y, m, 1); renderChecklist(); },
                 fundStatus:fundStatus, fundBalance:fundBalance, billsInMonth:billsInMonth,
                 nowIdx:nowIdx, setFundBalance:setFundBalance,
+                amountFor:amountFor, splitsFor:splitsFor, upcomingChange:upcomingChange,
                 openSettings:openSettings, snapshots:readSnapshots, takeSnapshot:takeSnapshot,
                 version:APP_VERSION, schemaVersion:SCHEMA_VERSION };
 }

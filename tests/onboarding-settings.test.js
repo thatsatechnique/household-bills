@@ -75,7 +75,7 @@ run('onboarding-settings', async (t, browser) => {
     t.ok('D nav switches panes', await page.isVisible('[data-pane="data"]') && !(await page.isVisible('[data-pane="people"]')));
     t.ok('D storage chip lives here now', await page.isVisible('#storageChip'));
     await page.click('[data-sec="about"]');
-    t.ok('D about shows version', /v\d+\.\d+\.\d+ · data format 1/.test(await page.textContent('#aboutVersion')), await page.textContent('#aboutVersion'));
+    t.ok('D about shows version', /v\d+\.\d+\.\d+ · data format 2/.test(await page.textContent('#aboutVersion')), await page.textContent('#aboutVersion'));
     await page.click('[data-sec="people"]');
     const rows = await page.$$('#peopleRows input');
     await rows[1].fill('Samantha');
@@ -131,14 +131,14 @@ run('onboarding-settings', async (t, browser) => {
   {
     const { ctx, page, errs } = await openPage(browser, { clock: '2026-08-12T10:00:00' });
     const v = await page.evaluate(() => JSON.parse(localStorage.getItem('householdBills.data')).version);
-    t.ok('F stored data carries version 1', v === 1, v);
+    t.ok('F stored data carries version 2', v === 2, v);
     await page.evaluate(() => {
       const s = JSON.parse(localStorage.getItem('householdBills.data'));
       delete s.version;                       // an old export without the field
       localStorage.setItem('householdBills.data', JSON.stringify(s));
     });
     await page.reload(); await page.waitForTimeout(300);
-    t.ok('F missing version is treated as 1', (await page.evaluate(() => BB.state.version)) === 1 && (await page.evaluate(() => BB.state.bills.length)) === 9);
+    t.ok('F missing version is treated as 1 and migrated to 2', (await page.evaluate(() => BB.state.version)) === 2 && (await page.evaluate(() => BB.state.bills.length === 9 && BB.state.bills.every(b => b.amounts.length === 1))));
     await page.evaluate(() => {
       const s = JSON.parse(localStorage.getItem('householdBills.data'));
       s.version = 99;

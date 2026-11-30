@@ -98,6 +98,9 @@ run('core', async (t, browser) => {
   await page.waitForTimeout(80);
   t.ok('amount mismatch warns', /exceed/.test(await page.textContent('#splitNote')), await page.textContent('#splitNote'));
   t.ok('amount mismatch still saveable', (await page.getAttribute('#billSave', 'disabled')) === null);
+  // A split change on an existing bill defaults to next month; this checks the current month.
+  t.ok('effective-from control shown for a split change', await page.isVisible('#effField'));
+  await page.check('#effThis');
   await page.click('#billSave');
   await page.waitForTimeout(150);
   t.ok('amount-mode summary form', (await page.evaluate(() => BB.splitSummary(BB.state.bills.find(b => b.id === 'rent')))) === 'Alex $1,680.00 / Sam $1,000.00');
@@ -111,6 +114,7 @@ run('core', async (t, browser) => {
   await page.click('#modePct');
   await page.fill('#splitRows input[data-pid="alex"]', '60');
   await page.fill('#splitRows input[data-pid="sam"]', '40');
+  await page.check('#effThis');
   await page.click('#billSave');
   await page.waitForTimeout(150);
   t.ok('restored percent split', (await page.evaluate(() => BB.splitSummary(BB.state.bills.find(b => b.id === 'rent')))) === 'Alex 60% ($1,440.00) / Sam 40% ($960.00)');
@@ -204,7 +208,7 @@ run('core', async (t, browser) => {
   const exported = await dl;
   t.ok('export downloads a dated json', /household-bills-\d{8}\.json/.test(exported.suggestedFilename()), exported.suggestedFilename());
   const payload = JSON.parse(require('fs').readFileSync(await exported.path(), 'utf8'));
-  t.ok('export carries the schema version', payload.version === 1 && Array.isArray(payload.bills));
+  t.ok('export carries the schema version', payload.version === 2 && Array.isArray(payload.bills) && payload.bills.every(b => Array.isArray(b.amounts) && b.amounts.length));
   await page.click('[data-sec="appearance"]');
   await page.click('#themeChoice [data-theme="dark"]');
   await page.waitForTimeout(100);
